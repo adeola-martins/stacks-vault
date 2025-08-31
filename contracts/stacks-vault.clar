@@ -385,3 +385,106 @@
       ;; Execute premium payment to originator
       (try! (stx-transfer? (- (get premium-amount position-data) platform-fee) 
                            tx-sender (get originator position-data)))
+
+        ;; Distribute platform fees
+      (if (> platform-fee u0)
+        (try! (stx-transfer? platform-fee tx-sender (var-get fee-collection-address)))
+        true
+      )
+      
+      ;; Transfer position ownership
+      (map-set derivative-positions-registry
+        { position-id: position-id }
+        (merge position-data { current-holder: tx-sender })
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+;; EXERCISE & SETTLEMENT ENGINE - AUTOMATED POSITION RESOLUTION
+
+;; Exercise call position with collateral release
+(define-public (exercise-call-position (position-id uint))
+  (begin
+    (asserts! (ensure-platform-operational) ERR_PLATFORM_MAINTENANCE_MODE)
+    (asserts! (validate-position-id position-id) ERR_INVALID_POSITION_ID)
+    
+    (let ((position-data (unwrap! 
+            (map-get? derivative-positions-registry { position-id: position-id }) 
+            ERR_POSITION_NOT_FOUND))
+          (exercise-cost (* (get strike-price position-data) (get contract-size position-data))))
+      
+      ;; Validate exercise conditions
+      (asserts! (is-position-active position-data) ERR_POSITION_EXPIRED)
+      (asserts! (is-eq (get position-type position-data) POSITION_TYPE_CALL) 
+                ERR_UNSUPPORTED_POSITION_TYPE)
+      (asserts! (is-eq (get current-holder position-data) tx-sender) ERR_NOT_POSITION_HOLDER)
+      
+      ;; Execute exercise payment
+      (try! (stx-transfer? exercise-cost tx-sender (get originator position-data)))
+      
+      ;; Release collateral to originator
+      (let ((originator-collateral (unwrap! 
+              (map-get? originator-collateral-ledger 
+                       { originator: (get originator position-data) }) 
+              ERR_MARGIN_REQUIREMENT_NOT_MET)))
+        (map-set originator-collateral-ledger
+          { originator: (get originator position-data) }
+          { 
+            total-locked-collateral: (- (get total-locked-collateral originator-collateral) 
+                                       (get collateral-amount position-data)),
+            available-balance: (+ (get available-balance originator-collateral) 
+                                 (get collateral-amount position-data))
+          }
+        )
+      )
+      
+      ;; Update position status
+      (map-set derivative-positions-registry
+        { position-id: position-id }
+        (merge position-data { current-status: STATUS_EXERCISED, collateral-status: false })
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+;; Exercise put position with payout distribution
+(define-public (exercise-put-position (position-id uint))
+  (begin
+    (asserts! (ensure-platform-operational) ERR_PLATFORM_MAINTENANCE_MODE)
+    (asserts! (validate-position-id position-id) ERR_INVALID_POSITION_ID)
+    
+    (let ((position-data (unwrap! 
+            (map-get? derivative-positions-registry { position-id: position-id }) 
+            ERR_POSITION_NOT_FOUND))
+          (settlement-amount (* (get strike-price position-data) (get contract-size position-data))))
+      
+      ;; Validate exercise conditions
+      (asserts! (is-position-active position-data) ERR_POSITION_EXPIRED)
+      (asserts! (is-eq (get position-type position-data) POSITION_TYPE_PUT) 
+                ERR_UNSUPPORTED_POSITION_TYPE)
+      (asserts! (is-eq (get current-holder position-data) tx-sender) ERR_NOT_POSITION_HOLDER)
+      
+      ;; Execute settlement payout
+      (try! (as-contract (stx-transfer? settlement-amount tx-sender tx-sender)))
+      
+      ;; Update collateral accounting
+      (let ((originator-collateral (unwrap! 
+              (map-get? originator-collateral-ledger 
+                       { originator: (get originator position-data) }) 
+              ERR_MARGIN_REQUIREMENT_NOT_MET))
+            (remaining-collateral (- (get collateral-amount position-data) settlement-amount)))
+        (map-set originator-collateral-ledger
+          { originator: (get originator position-data) }
+          { 
+            total-locked-collateral: (- (get total-locked-collateral originator-collateral) 
+                                       (get collateral-amount position-data)),
+            available-balance: (+ (get available-balance originator-collateral) 
+                                 remaining-collateral)
+          }
+        )
+      )
