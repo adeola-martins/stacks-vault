@@ -199,3 +199,94 @@
     (ok true)
   )
 )
+
+;; Withdraw available collateral from protocol
+(define-public (withdraw-collateral (withdrawal-amount uint))
+  (begin
+    ;; Operational safety checks
+    (asserts! (ensure-platform-operational) ERR_PLATFORM_MAINTENANCE_MODE)
+    (asserts! (> withdrawal-amount u0) ERR_INVALID_PRICE_FEED)
+    
+    (let ((collateral-state (unwrap! 
+            (map-get? originator-collateral-ledger { originator: tx-sender }) 
+            ERR_MARGIN_REQUIREMENT_NOT_MET)))
+      
+      ;; Verify sufficient available balance
+      (asserts! (>= (get available-balance collateral-state) withdrawal-amount) 
+                ERR_MARGIN_REQUIREMENT_NOT_MET)
+      
+      ;; Execute withdrawal transfer
+      (try! (as-contract (stx-transfer? withdrawal-amount tx-sender tx-sender)))
+      
+      ;; Update collateral accounting
+      (map-set originator-collateral-ledger
+        { originator: tx-sender }
+        { 
+          total-locked-collateral: (get total-locked-collateral collateral-state),
+          available-balance: (- (get available-balance collateral-state) withdrawal-amount)
+        }
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+;; PUBLIC READ-ONLY INTERFACE - TRANSPARENT PROTOCOL STATE ACCESS
+
+;; Retrieve comprehensive position details
+(define-read-only (get-position-details (position-id uint))
+  (begin
+    (asserts! (validate-position-id position-id) ERR_INVALID_POSITION_ID)
+    (ok (map-get? derivative-positions-registry { position-id: position-id }))
+  )
+)
+
+;; Query originator's collateral status
+(define-read-only (get-collateral-status (originator principal))
+  (map-get? originator-collateral-ledger { originator: originator })
+)
+
+;; Access current platform configuration
+(define-read-only (get-platform-status)
+  {
+    maintenance-mode: (var-get platform-maintenance-active),
+    emergency-mode: (var-get emergency-mode-active),
+    platform-fee-rate: (var-get platform-fee-basis-points),
+    next-position-id: (var-get next-available-position-id)
+  }
+)
+
+;; Retrieve price feed data
+(define-read-only (get-price-feed (current-block-height uint))
+  (map-get? blockchain-price-feeds { feed-block-height: stacks-block-height })
+)
+
+;; POSITION CREATION ENGINE - SOPHISTICATED DERIVATIVE MINTING
+
+(define-public (mint-derivative-position 
+    (strike-price uint)
+    (premium-amount uint)
+    (expiration-block uint)
+    (position-type uint)
+    (contract-size uint))
+  (let ((new-position-id (var-get next-available-position-id)))
+    
+    ;; Comprehensive platform and input validation
+    (asserts! (ensure-platform-operational) ERR_PLATFORM_MAINTENANCE_MODE)
+    (asserts! (and (>= strike-price MIN_STRIKE_PRICE) 
+                   (<= strike-price MAX_STRIKE_PRICE)) ERR_INVALID_STRIKE_PRICE)
+    (asserts! (> premium-amount u0) ERR_INVALID_PREMIUM)
+    (asserts! (and (>= contract-size MIN_CONTRACT_SIZE) 
+                   (<= contract-size MAX_CONTRACT_SIZE)) ERR_INVALID_CONTRACT_SIZE)
+    (asserts! (and 
+               (> expiration-block (+ stacks-block-height MIN_EXPIRATION_BLOCKS))
+               (< expiration-block (+ stacks-block-height MAX_EXPIRATION_BLOCKS))
+              ) ERR_INVALID_EXPIRATION_TIME)
+    (asserts! (validate-position-type position-type) ERR_UNSUPPORTED_POSITION_TYPE)
+    
+    ;; Calculate and validate collateral requirements
+    (let ((required-collateral (calculate-collateral-requirement 
+                                position-type strike-price contract-size)))
+      
+      (asserts! (> required-collateral u0) ERR_MARGIN_REQUIREMENT_NOT_MET)
