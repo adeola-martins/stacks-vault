@@ -290,3 +290,98 @@
                                 position-type strike-price contract-size)))
       
       (asserts! (> required-collateral u0) ERR_MARGIN_REQUIREMENT_NOT_MET)
+
+      ;; Verify and lock collateral
+      (let ((originator-collateral (unwrap! 
+              (map-get? originator-collateral-ledger { originator: tx-sender }) 
+              ERR_MARGIN_REQUIREMENT_NOT_MET)))
+        
+        (asserts! (>= (get available-balance originator-collateral) required-collateral) 
+                  ERR_MARGIN_REQUIREMENT_NOT_MET)
+        
+        ;; Execute collateral lock
+        (map-set originator-collateral-ledger
+          { originator: tx-sender }
+          { 
+            total-locked-collateral: (+ (get total-locked-collateral originator-collateral) 
+                                       required-collateral),
+            available-balance: (- (get available-balance originator-collateral) 
+                                 required-collateral)
+          }
+        )
+      )
+      
+      ;; Mint new derivative position
+      (map-set derivative-positions-registry
+        { position-id: new-position-id }
+        {
+          originator: tx-sender,
+          current-holder: tx-sender,
+          strike-price: strike-price,
+          premium-amount: premium-amount,
+          expiration-block: expiration-block,
+          position-type: position-type,
+          current-status: STATUS_ACTIVE,
+          contract-size: contract-size,
+          creation-block: stacks-block-height,
+          collateral-amount: required-collateral,
+          collateral-status: true
+        }
+      )
+      
+      ;; Increment global position counter
+      (var-set next-available-position-id (+ new-position-id u1))
+      
+      (ok new-position-id)
+    )
+  )
+)
+
+;; POSITION TRANSFER MECHANISM - SECONDARY MARKET INFRASTRUCTURE
+
+;; Transfer position ownership to new holder
+(define-public (transfer-position-ownership (position-id uint) (new-holder principal))
+  (begin
+    (asserts! (ensure-platform-operational) ERR_PLATFORM_MAINTENANCE_MODE)
+    (asserts! (validate-position-id position-id) ERR_INVALID_POSITION_ID)
+    
+    (let ((position-data (unwrap! 
+            (map-get? derivative-positions-registry { position-id: position-id }) 
+            ERR_POSITION_NOT_FOUND)))
+      
+      ;; Validate transfer conditions
+      (asserts! (is-position-active position-data) ERR_POSITION_EXPIRED)
+      (asserts! (is-eq (get current-holder position-data) tx-sender) ERR_NOT_POSITION_HOLDER)
+      
+      ;; Execute ownership transfer
+      (map-set derivative-positions-registry
+        { position-id: position-id }
+        (merge position-data { current-holder: new-holder })
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+;; POSITION ACQUISITION SYSTEM - SECONDARY MARKET TRADING
+
+;; Purchase position from originator with fee distribution
+(define-public (acquire-position (position-id uint))
+  (begin
+    (asserts! (ensure-platform-operational) ERR_PLATFORM_MAINTENANCE_MODE)
+    (asserts! (validate-position-id position-id) ERR_INVALID_POSITION_ID)
+    
+    (let ((position-data (unwrap! 
+            (map-get? derivative-positions-registry { position-id: position-id }) 
+            ERR_POSITION_NOT_FOUND))
+          (platform-fee (calculate-platform-fees (get premium-amount position-data))))
+      
+      ;; Validate acquisition conditions
+      (asserts! (is-position-active position-data) ERR_POSITION_EXPIRED)
+      (asserts! (is-eq (get originator position-data) (get current-holder position-data)) 
+                ERR_UNAUTHORIZED_ACCESS)
+      
+      ;; Execute premium payment to originator
+      (try! (stx-transfer? (- (get premium-amount position-data) platform-fee) 
+                           tx-sender (get originator position-data)))
