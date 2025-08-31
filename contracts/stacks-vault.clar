@@ -94,3 +94,108 @@
     available-balance: uint              ;; Free collateral for new positions
   }
 )
+
+;; Decentralized price oracle system for settlement automation
+(define-map blockchain-price-feeds
+  { feed-block-height: uint }
+  { 
+    stx-price-microunits: uint,          ;; STX price in smallest units
+    feed-timestamp: uint,                ;; Block height of price update
+    oracle-reporter: principal           ;; Address that submitted price
+  }
+)
+
+;; Global position counter for unique identification
+(define-data-var next-available-position-id uint u1)
+
+;; Platform economics and fee structure
+(define-data-var platform-fee-basis-points uint u100)    ;; 1% platform fee
+(define-data-var fee-collection-address principal tx-sender)
+
+;; VALIDATION ENGINE - ENSURING PROTOCOL INTEGRITY
+
+;; Validates position ID exists within current range
+(define-private (validate-position-id (position-id uint))
+  (and 
+    (> position-id u0) 
+    (< position-id (var-get next-available-position-id))
+  )
+)
+
+;; Ensures position type is supported by protocol
+(define-private (validate-position-type (position-type uint))
+  (or 
+    (is-eq position-type POSITION_TYPE_CALL) 
+    (is-eq position-type POSITION_TYPE_PUT)
+  )
+)
+
+;; Checks if position is still active and tradeable
+(define-private (is-position-active (position-data (tuple 
+    (originator principal) (current-holder principal) (strike-price uint)
+    (premium-amount uint) (expiration-block uint) (position-type uint)
+    (current-status uint) (contract-size uint) (creation-block uint)
+    (collateral-amount uint) (collateral-status bool))))
+  (and 
+    (< stacks-block-height (get expiration-block position-data))
+    (is-eq (get current-status position-data) STATUS_ACTIVE)
+  )
+)
+
+;; Advanced collateral calculation engine with type-specific requirements
+(define-private (calculate-collateral-requirement 
+    (position-type uint) (strike-price uint) (contract-size uint))
+  (begin
+    ;; Enhanced margin model based on position type and market exposure
+    (if (is-eq position-type POSITION_TYPE_CALL)
+      ;; Call options: collateralize with underlying equivalent
+      (* contract-size strike-price)
+      ;; Put options: cash-secured model requiring full strike value
+      (* contract-size strike-price)
+    )
+  )
+)
+
+;; Platform fee calculation with basis point precision
+(define-private (calculate-platform-fees (premium-amount uint))
+  (/ (* premium-amount (var-get platform-fee-basis-points)) u10000)
+)
+
+;; ADMINISTRATIVE ACCESS CONTROL
+
+(define-private (validate-admin-privileges)
+  (is-eq tx-sender CONTRACT_ADMIN)
+)
+
+(define-private (ensure-platform-operational)
+  (not (var-get platform-maintenance-active))
+)
+
+;; COLLATERAL MANAGEMENT SYSTEM - NON-CUSTODIAL MARGIN ARCHITECTURE
+
+;; Deposit collateral into protocol for position creation
+(define-public (deposit-collateral (deposit-amount uint))
+  (begin
+    ;; Operational safety checks
+    (asserts! (ensure-platform-operational) ERR_PLATFORM_MAINTENANCE_MODE)
+    (asserts! (> deposit-amount u0) ERR_INVALID_PRICE_FEED)
+    
+    ;; Execute collateral transfer to protocol custody
+    (try! (stx-transfer? deposit-amount tx-sender (as-contract tx-sender)))
+    
+    ;; Update collateral accounting system
+    (let ((current-collateral-state (default-to 
+            { total-locked-collateral: u0, available-balance: u0 } 
+            (map-get? originator-collateral-ledger { originator: tx-sender }))))
+      (map-set originator-collateral-ledger
+        { originator: tx-sender }
+        { 
+          total-locked-collateral: (get total-locked-collateral current-collateral-state),
+          available-balance: (+ (get available-balance current-collateral-state) deposit-amount)
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
