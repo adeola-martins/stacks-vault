@@ -488,3 +488,80 @@
           }
         )
       )
+
+      ;; Update position status
+      (map-set derivative-positions-registry
+        { position-id: position-id }
+        (merge position-data { current-status: STATUS_EXERCISED, collateral-status: false })
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+;; EXPIRATION HANDLING - AUTOMATED POSITION CLEANUP
+
+;; Process expired positions with collateral release
+(define-public (process-expired-position (position-id uint))
+  (begin
+    (asserts! (validate-position-id position-id) ERR_INVALID_POSITION_ID)
+    
+    (let ((position-data (unwrap! 
+            (map-get? derivative-positions-registry { position-id: position-id }) 
+            ERR_POSITION_NOT_FOUND)))
+      
+      ;; Validate expiration conditions
+      (asserts! (>= stacks-block-height (get expiration-block position-data)) ERR_UNAUTHORIZED_ACCESS)
+      (asserts! (is-eq (get current-status position-data) STATUS_ACTIVE) 
+                ERR_POSITION_ALREADY_SETTLED)
+      
+      ;; Release locked collateral
+      (if (get collateral-status position-data)
+        (let ((originator-collateral (unwrap! 
+                (map-get? originator-collateral-ledger 
+                         { originator: (get originator position-data) }) 
+                ERR_MARGIN_REQUIREMENT_NOT_MET)))
+          (map-set originator-collateral-ledger
+            { originator: (get originator position-data) }
+            { 
+              total-locked-collateral: (- (get total-locked-collateral originator-collateral) 
+                                         (get collateral-amount position-data)),
+              available-balance: (+ (get available-balance originator-collateral) 
+                                   (get collateral-amount position-data))
+            }
+          )
+        )
+        true
+      )
+      
+      ;; Mark position as expired
+      (map-set derivative-positions-registry
+        { position-id: position-id }
+        (merge position-data { current-status: STATUS_EXPIRED, collateral-status: false })
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+;; PRICE ORACLE SYSTEM - DECENTRALIZED SETTLEMENT DATA
+
+;; Submit price feed update for settlement calculations
+(define-public (update-price-oracle (stx-price uint))
+  (begin
+    (asserts! (> stx-price u0) ERR_INVALID_PRICE_FEED)
+    
+    (map-set blockchain-price-feeds
+      { feed-block-height: stacks-block-height }
+      { 
+        stx-price-microunits: stx-price, 
+        feed-timestamp: stacks-block-height, 
+        oracle-reporter: tx-sender 
+      }
+    )
+    
+    (ok true)
+  )
+)
